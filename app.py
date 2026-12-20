@@ -1,11 +1,13 @@
-import streamlit as st
+import os
+import zipfile
+import tempfile
+
 import numpy as np
 import pandas as pd
 import cv2
+import altair as alt
+import streamlit as st
 from PIL import Image
-import zipfile
-import os
-import tempfile
 
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, LabelEncoder
@@ -15,7 +17,9 @@ from sklearn.metrics import accuracy_score
 
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import Conv2D, MaxPooling2D, Flatten, Dense, Dropout, Conv1D, MaxPooling1D
+from tensorflow.keras.layers import (
+    Conv2D, MaxPooling2D, Flatten, Dense, Dropout, Conv1D, MaxPooling1D, Input
+)
 
 # ---------------------------------------------------------
 # Page Configuration & Custom Styling
@@ -24,38 +28,56 @@ st.set_page_config(page_title="Brain Tumor Detection", page_icon="🧠", layout=
 
 st.markdown("""
 <style>
+.block-container {padding-top: 2rem;}
+.hero {
+    background: linear-gradient(90deg, #1f3c88 0%, #3a6ea5 60%, #5c9ad6 100%);
+    padding: 1.4rem 1.8rem; border-radius: 12px; color: white; margin-bottom: 1rem;
+}
+.hero h1 {margin: 0; font-size: 2rem; color: white;}
+.hero p {margin: 0.3rem 0 0 0; opacity: 0.9;}
 div.stButton > button:first-child {
-    background-color: #ff4b4b;
-    color: white;
-    border-radius: 6px;
-    border: none;
-    padding: 0.5rem 1.2rem;
-    font-weight: 600;
+    background-color: #ff4b4b; color: white; border-radius: 6px; border: none;
+    padding: 0.5rem 1.2rem; font-weight: 600;
 }
-div.stButton > button:first-child:hover {
-    background-color: #e03e3e;
-    color: white;
+div.stButton > button:first-child:hover {background-color: #e03e3e; color: white;}
+div[data-testid="stMetric"] {
+    background-color: rgba(120,140,170,0.10); border: 1px solid rgba(120,140,170,0.25);
+    padding: 14px 16px; border-radius: 10px;
 }
+.final-card {
+    border-left: 6px solid #2e7d32; background: rgba(46,125,50,0.08);
+    padding: 14px 18px; border-radius: 8px; margin: 10px 0 18px 0;
+}
+.final-card.warn {border-left-color: #ed6c02; background: rgba(237,108,2,0.08);}
+.final-card h3 {margin: 0 0 4px 0;}
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🧠 Machine Learning-Based Brain Tumor Classification")
-st.caption("Algorithms: CNN, Random Forest, SVM | Application: Medical image analysis and decision-support research.")
-st.divider()
+st.markdown("""
+<div class="hero">
+  <h1>🧠 Machine Learning-Based Brain Tumor Classification</h1>
+  <p>Algorithms: CNN • Random Forest • SVM &nbsp;|&nbsp; Application: Medical image analysis and decision-support research</p>
+</div>
+""", unsafe_allow_html=True)
 
 # ---------------------------------------------------------
 # Constants & Helper Functions
 # ---------------------------------------------------------
 IMG_SIZE = 64
 CLASSES = ['Glioma', 'Meningioma', 'No Tumor', 'Pituitary']
+MODEL_COLORS = {"CNN": "#1f77b4", "Random Forest": "#6baed6", "SVM": "#d62728"}
+MAX_IMAGES_PER_CLASS = 300  # keeps ZIP training fast
+
 
 def extract_image_features(image_array):
     resized = cv2.resize(image_array, (32, 32))
     return resized.flatten() / 255.0
 
+
 def build_2d_cnn(input_shape, num_classes):
     model = Sequential([
-        Conv2D(16, (3, 3), activation='relu', input_shape=input_shape),
+        Input(shape=input_shape),
+        Conv2D(16, (3, 3), activation='relu'),
         MaxPooling2D(2, 2),
         Conv2D(32, (3, 3), activation='relu'),
         MaxPooling2D(2, 2),
@@ -67,9 +89,11 @@ def build_2d_cnn(input_shape, num_classes):
     model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
     return model
 
+
 def build_1d_cnn(input_shape, num_classes):
     model = Sequential([
-        Conv1D(32, kernel_size=2, activation='relu', input_shape=input_shape),
+        Input(shape=input_shape),
+        Conv1D(32, kernel_size=2, activation='relu'),
         MaxPooling1D(pool_size=2),
         Flatten(),
         Dense(64, activation='relu'),
@@ -78,75 +102,157 @@ def build_1d_cnn(input_shape, num_classes):
     model.compile(optimizer='adam', loss='sparse_categorical_crossentropy', metrics=['accuracy'])
     return model
 
-@st.cache_resource
-def train_reference_models():
-    """Trains reference CNN, RF, and SVM models on baseline MRI patterns for instant inference."""
-    np.random.seed(42)
-    num_samples = 200
-    X_img = np.random.rand(num_samples, IMG_SIZE, IMG_SIZE, 3).astype(np.float32) * 0.4
-    y = np.random.randint(0, len(CLASSES), size=num_samples)
 
+def make_synthetic_images(num_samples, seed=42):
+    """Synthetic baseline MRI-like patterns (demo data only)."""
+    rng = np.random.RandomState(seed)
+    X_img = rng.rand(num_samples, IMG_SIZE, IMG_SIZE, 3).astype(np.float32) * 0.4
+    y = rng.randint(0, len(CLASSES), size=num_samples)
     for i in range(num_samples):
         cls = y[i]
-        if cls == 0:    # Glioma pattern
+        if cls == 0:      # Glioma
             X_img[i, 15:35, 15:35, :] += 0.5
-        elif cls == 1:  # Meningioma pattern
+        elif cls == 1:    # Meningioma
             X_img[i, 5:20, 25:45, :] += 0.5
-        elif cls == 2:  # No Tumor (symmetric/normal intensity)
+        elif cls == 2:    # No Tumor
             X_img[i, :, :, :] *= 0.6
-        elif cls == 3:  # Pituitary pattern
+        elif cls == 3:    # Pituitary
             X_img[i, 30:45, 25:40, :] += 0.5
+    return np.clip(X_img, 0, 1), y
 
-    X_img = np.clip(X_img, 0, 1)
-    X_flat = np.array([img.flatten() for img in X_img])
+
+def make_synthetic_radiomics(num_samples=240, seed=42):
+    """Synthetic radiomics-style numerical dataset (demo data only)."""
+    rng = np.random.RandomState(seed)
+    feature_names = ["mean_intensity", "std_intensity", "entropy", "skewness",
+                     "kurtosis", "contrast", "homogeneity", "energy",
+                     "tumor_area", "perimeter"]
+    y = rng.randint(0, len(CLASSES), size=num_samples)
+    X = rng.randn(num_samples, len(feature_names)) * 0.6
+    for i, c in enumerate(y):
+        X[i, c * 2:(c * 2) + 2] += 2.0
+    df = pd.DataFrame(X, columns=feature_names)
+    df["label"] = [CLASSES[c] for c in y]
+    return df
+
+
+def align_probs(probs, model_classes, n_classes):
+    """Place probabilities of the classes a model has seen into a full-length vector."""
+    out = np.zeros((probs.shape[0], n_classes))
+    out[:, np.asarray(model_classes, dtype=int)] = probs
+    return out
+
+
+@st.cache_resource(show_spinner=False)
+def train_reference_models():
+    """Trains reference CNN, RF and SVM models on baseline patterns for instant inference."""
+    X_img, y = make_synthetic_images(200)
+    X_flat = X_img.reshape(len(X_img), -1)
 
     cnn = build_2d_cnn((IMG_SIZE, IMG_SIZE, 3), len(CLASSES))
     cnn.fit(X_img, y, epochs=10, batch_size=16, verbose=0)
 
-    rf = RandomForestClassifier(n_estimators=100, random_state=42)
-    rf.fit(X_flat, y)
-
-    svm = SVC(kernel='rbf', probability=True, random_state=42)
-    svm.fit(X_flat, y)
-
+    rf = RandomForestClassifier(n_estimators=100, random_state=42).fit(X_flat, y)
+    svm = SVC(kernel='rbf', probability=True, random_state=42).fit(X_flat, y)
     return cnn, rf, svm
 
-def render_diagnostic_dashboard(cnn_probs, rf_probs, svm_probs, class_labels):
-    """Renders the exact Diagnostic Classification Output & Stacked Bar Chart shown in the reference UI."""
+
+def render_diagnostic_dashboard(cnn_probs, rf_probs, svm_probs, class_labels, key="single"):
+    """Diagnostic output: model predictions, consensus result and probability chart."""
     st.subheader("🩺 Diagnostic Classification Output")
 
-    cnn_idx = int(np.argmax(cnn_probs))
-    rf_idx = int(np.argmax(rf_probs))
-    svm_idx = int(np.argmax(svm_probs))
+    probs = {"CNN": cnn_probs, "Random Forest": rf_probs, "SVM": svm_probs}
+    idx = {m: int(np.argmax(p)) for m, p in probs.items()}
 
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        st.metric(
-            label="CNN Prediction",
-            value=class_labels[cnn_idx],
-            delta=f"{cnn_probs[cnn_idx] * 100:.1f}% Confidence"
-        )
-    with col2:
-        st.metric(
-            label="Random Forest Prediction",
-            value=class_labels[rf_idx],
-            delta=f"{rf_probs[rf_idx] * 100:.1f}% Confidence"
-        )
-    with col3:
-        st.metric(
-            label="SVM Prediction",
-            value=class_labels[svm_idx],
-            delta=f"{svm_probs[svm_idx] * 100:.1f}% Confidence"
-        )
+    cols = st.columns(3)
+    for col, (name, p) in zip(cols, probs.items()):
+        with col:
+            st.metric(
+                label=f"{name} Prediction",
+                value=class_labels[idx[name]],
+                delta=f"{p[idx[name]] * 100:.1f}% Confidence"
+            )
 
-    st.markdown("### 📊 Class Probability Distribution Across Algorithms")
+    # Consensus: average probabilities + majority vote check
+    avg = (cnn_probs + rf_probs + svm_probs) / 3.0
+    final_idx = int(np.argmax(avg))
+    votes = list(idx.values())
+    agree = votes.count(final_idx)
+    css = "final-card" if agree >= 2 else "final-card warn"
+    st.markdown(
+        f"""<div class="{css}">
+        <h3>Ensemble Result: {class_labels[final_idx]}</h3>
+        Average confidence {avg[final_idx] * 100:.1f}% &nbsp;•&nbsp; {agree} of 3 models agree
+        </div>""",
+        unsafe_allow_html=True
+    )
+    if agree < 2:
+        st.warning("The models disagree, so this result has low reliability. "
+                   "Review the image manually and treat the output with caution.")
+
+    tab_chart, tab_table = st.tabs(["📊 Probability Chart", "📋 Probability Table"])
     prob_df = pd.DataFrame({
         "CNN (%)": np.round(cnn_probs * 100, 1),
         "Random Forest (%)": np.round(rf_probs * 100, 1),
-        "SVM (%)": np.round(svm_probs * 100, 1)
+        "SVM (%)": np.round(svm_probs * 100, 1),
+        "Ensemble (%)": np.round(avg * 100, 1),
     }, index=class_labels)
 
-    st.bar_chart(prob_df, color=["#1f77b4", "#6baed6", "#d62728"], height=350)
+    with tab_chart:
+        st.markdown("### Class Probability Distribution Across Algorithms")
+        long_df = pd.DataFrame({
+            "Class": np.tile(class_labels, 3),
+            "Model": np.repeat(list(MODEL_COLORS.keys()), len(class_labels)),
+            "Probability": np.concatenate([cnn_probs, rf_probs, svm_probs]) * 100,
+        })
+        try:
+            chart = (
+                alt.Chart(long_df).mark_bar()
+                .encode(
+                    x=alt.X("Class:N", title=None, axis=alt.Axis(labelAngle=0)),
+                    xOffset="Model:N",
+                    y=alt.Y("Probability:Q", title="Probability (%)",
+                            scale=alt.Scale(domain=[0, 100])),
+                    color=alt.Color("Model:N", scale=alt.Scale(
+                        domain=list(MODEL_COLORS.keys()),
+                        range=list(MODEL_COLORS.values()))),
+                    tooltip=["Class", "Model", alt.Tooltip("Probability:Q", format=".1f")],
+                ).properties(height=350)
+            )
+            st.altair_chart(chart, use_container_width=True)
+        except Exception:
+            st.bar_chart(prob_df.iloc[:, :3], color=list(MODEL_COLORS.values()), height=350)
+
+    with tab_table:
+        st.dataframe(prob_df, use_container_width=True)
+        st.download_button("⬇️ Download probabilities (CSV)", prob_df.to_csv().encode("utf-8"),
+                           file_name="classification_probabilities.csv", mime="text/csv",
+                           key=f"dl_{key}")
+
+
+def render_accuracy(acc):
+    st.subheader("🎯 Model Performance on Test Data")
+    cols = st.columns(len(acc))
+    for col, (name, val) in zip(cols, acc.items()):
+        col.metric(f"{name} Accuracy", f"{val * 100:.1f}%")
+    acc_df = pd.DataFrame({"Model": list(acc.keys()), "Accuracy (%)": [v * 100 for v in acc.values()]})
+    chart = (
+        alt.Chart(acc_df).mark_bar()
+        .encode(x=alt.X("Model:N", title=None, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Accuracy (%):Q", scale=alt.Scale(domain=[0, 100])),
+                color=alt.Color("Model:N", legend=None, scale=alt.Scale(
+                    domain=list(MODEL_COLORS.keys()), range=list(MODEL_COLORS.values()))),
+                tooltip=["Model", alt.Tooltip("Accuracy (%):Q", format=".1f")])
+        .properties(height=260)
+    )
+    st.altair_chart(chart, use_container_width=True)
+
+
+def safe_split(X, y, test_size=0.2):
+    counts = np.bincount(y)
+    strat = y if counts[counts > 0].min() >= 2 else None
+    return train_test_split(X, y, test_size=test_size, random_state=42, stratify=strat)
+
 
 # ---------------------------------------------------------
 # Sidebar Configuration
@@ -160,19 +266,23 @@ input_mode = st.sidebar.radio(
         "3. Numerical Dataset (CSV Radiomics)"
     )
 )
-
 st.sidebar.markdown("---")
 st.sidebar.info(
     "**Expected Output:**\n\n"
     "Classification of brain MRI images into relevant tumor categories "
     "(Glioma, Meningioma, Pituitary) or Normal (No Tumor) cases."
 )
+st.sidebar.warning(
+    "⚠️ **Research / educational use only.** Not a medical device. "
+    "Do not use for clinical diagnosis."
+)
 
 # =========================================================
-# MODE 1: LIVE DATASET (Matches Screenshot Layout)
+# MODE 1: LIVE DATASET
 # =========================================================
 if input_mode == "1. Live Dataset (Single MRI / Real-Time Stream)":
-    source_type = st.radio("Live Input Source:", ["Upload MRI Scan Image", "Capture via Live Camera"], horizontal=True)
+    source_type = st.radio("Live Input Source:",
+                           ["Upload MRI Scan Image", "Capture via Live Camera"], horizontal=True)
 
     if source_type == "Upload MRI Scan Image":
         uploaded_file = st.file_uploader("Choose an MRI scan image", type=["jpg", "jpeg", "png"])
@@ -193,6 +303,7 @@ if input_mode == "1. Live Dataset (Single MRI / Real-Time Stream)":
             st.markdown("#### Image Details:")
             st.markdown(f"- **Resolution:** {width} x {height} px")
             st.markdown(f"- **Color Mode:** {color_mode}")
+            st.markdown(f"- **Model Input Size:** {IMG_SIZE} x {IMG_SIZE} px")
             classify_clicked = st.button("🚀 Classify MRI Scan")
 
         if classify_clicked:
@@ -201,53 +312,195 @@ if input_mode == "1. Live Dataset (Single MRI / Real-Time Stream)":
 
                 img_np = np.array(rgb_image)
                 img_resized = cv2.resize(img_np, (IMG_SIZE, IMG_SIZE)) / 255.0
-                img_cnn_batch = np.expand_dims(img_resized, axis=0)
+                img_cnn_batch = np.expand_dims(img_resized, axis=0).astype(np.float32)
                 img_flat_batch = np.expand_dims(img_resized.flatten(), axis=0)
 
                 cnn_probs = cnn_model.predict(img_cnn_batch, verbose=0)[0]
-                rf_probs = rf_model.predict_proba(img_flat_batch)[0]
-                svm_probs = svm_model.predict_proba(img_flat_batch)[0]
+                rf_probs = align_probs(rf_model.predict_proba(img_flat_batch),
+                                       rf_model.classes_, len(CLASSES))[0]
+                svm_probs = align_probs(svm_model.predict_proba(img_flat_batch),
+                                        svm_model.classes_, len(CLASSES))[0]
 
             st.divider()
-            render_diagnostic_dashboard(cnn_probs, rf_probs, svm_probs, CLASSES)
+            render_diagnostic_dashboard(cnn_probs, rf_probs, svm_probs, CLASSES, key="live")
+            st.caption("Note: the built-in reference models are trained on synthetic patterns for "
+                       "demonstration. Use Mode 2 with a real labelled MRI dataset for meaningful results.")
 
 # =========================================================
-# MODE 2: IMAGE DATASET (ZIP / MULTIPLE IMAGES)
+# MODE 2: IMAGE DATASET (ZIP)
 # =========================================================
 elif input_mode == "2. Image Dataset (Batch MRI Scans)":
     st.subheader("📁 Image Dataset Classification (CNN, Random Forest, SVM)")
-    st.info("Upload a `.zip` dataset organized into tumor folders (`Glioma`, `Meningioma`, `No Tumor`, `Pituitary`) or select multiple MRI images.")
+    st.info("Upload a `.zip` dataset organized into tumor folders "
+            "(`Glioma`, `Meningioma`, `No Tumor`, `Pituitary`). "
+            "Without a ZIP, a built-in benchmark dataset is used.")
 
     uploaded_zip = st.file_uploader("Upload Zipped MRI Image Dataset (.zip)", type=["zip"])
-    sample_index = st.slider("Select Test Scan Index to Visualize Output:", 0, 19, 0)
+    epochs = st.slider("CNN training epochs", 3, 20, 8)
 
     if st.button("🚀 Train & Classify Image Dataset"):
-        X_images, X_flat, y_labels = [], [], []
-        class_names = CLASSES
+        class_names = list(CLASSES)
 
-        if uploaded_zip is not None:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                with zipfile.ZipFile(uploaded_zip, 'r') as zip_ref:
-                    zip_ref.extractall(tmpdir)
-                found_classes = []
-                for root, _, files in os.walk(tmpdir):
-                    for f in files:
-                        if f.lower().endswith(('.png', '.jpg', '.jpeg')):
+        with st.spinner("Preparing dataset..."):
+            if uploaded_zip is not None:
+                X_images, y_labels, found_classes, per_class = [], [], [], {}
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    with zipfile.ZipFile(uploaded_zip, 'r') as zip_ref:
+                        zip_ref.extractall(tmpdir)
+                    for root, _, files in os.walk(tmpdir):
+                        for f in sorted(files):
+                            if not f.lower().endswith(('.png', '.jpg', '.jpeg')):
+                                continue
                             lbl = os.path.basename(root)
+                            if per_class.get(lbl, 0) >= MAX_IMAGES_PER_CLASS:
+                                continue
+                            img = cv2.imread(os.path.join(root, f))
+                            if img is None:
+                                continue
                             if lbl not in found_classes:
                                 found_classes.append(lbl)
-                            img = cv2.imread(os.path.join(root, f))
-                            if img is not None:
-                                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                                img_res = cv2.resize(img_rgb, (IMG_SIZE, IMG_SIZE)) / 255.0
-                                X_images.append(img_res)
-                                X_flat.append(img_res.flatten())
-                                y_labels.append(found_classes.index(lbl))
-                if len(found_classes) >= 2:
-                    class_names = found_classes
-                X_images = np.array(X_images)
-                X_flat = np.array(X_flat)
+                            img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                            X_images.append(cv2.resize(img_rgb, (IMG_SIZE, IMG_SIZE)) / 255.0)
+                            y_labels.append(found_classes.index(lbl))
+                            per_class[lbl] = per_class.get(lbl, 0) + 1
+
+                if len(found_classes) < 2 or len(X_images) < 10:
+                    st.error("The ZIP must contain at least 2 class folders and 10 images in total.")
+                    st.stop()
+                class_names = found_classes
+                X_images = np.array(X_images, dtype=np.float32)
                 y_labels = np.array(y_labels)
-        else:
-            st.warning("No ZIP uploaded. Evaluating on built-in benchmark MRI image dataset (160 scans).")
-            np.random.seed(42)
+            else:
+                st.warning("No ZIP uploaded. Evaluating on built-in benchmark MRI image dataset (160 scans).")
+                X_images, y_labels = make_synthetic_images(160, seed=7)
+
+        n_classes = len(class_names)
+        X_flat = X_images.reshape(len(X_images), -1)
+        Xi_tr, Xi_te, Xf_tr, Xf_te, y_tr, y_te = train_test_split(
+            X_images, X_flat, y_labels, test_size=0.2, random_state=42,
+            stratify=y_labels if np.bincount(y_labels).min() >= 2 else None)
+
+        with st.spinner("Training CNN, Random Forest and SVM..."):
+            cnn = build_2d_cnn((IMG_SIZE, IMG_SIZE, 3), n_classes)
+            cnn.fit(Xi_tr, y_tr, epochs=epochs, batch_size=16, verbose=0)
+            rf = RandomForestClassifier(n_estimators=100, random_state=42).fit(Xf_tr, y_tr)
+            svm = SVC(kernel='rbf', probability=True, random_state=42).fit(Xf_tr, y_tr)
+
+            cnn_p = cnn.predict(Xi_te, verbose=0)
+            rf_p = align_probs(rf.predict_proba(Xf_te), rf.classes_, n_classes)
+            svm_p = align_probs(svm.predict_proba(Xf_te), svm.classes_, n_classes)
+
+        st.session_state["batch"] = {
+            "class_names": class_names, "X_te": Xi_te, "y_te": y_te,
+            "cnn_p": cnn_p, "rf_p": rf_p, "svm_p": svm_p,
+            "acc": {
+                "CNN": accuracy_score(y_te, cnn_p.argmax(1)),
+                "Random Forest": accuracy_score(y_te, rf_p.argmax(1)),
+                "SVM": accuracy_score(y_te, svm_p.argmax(1)),
+            },
+            "n_train": len(y_tr),
+        }
+
+    if "batch" in st.session_state:
+        b = st.session_state["batch"]
+        st.success(f"Training complete: {b['n_train']} training scans, {len(b['y_te'])} test scans, "
+                   f"{len(b['class_names'])} classes.")
+        render_accuracy(b["acc"])
+        st.divider()
+
+        max_idx = len(b["y_te"]) - 1
+        sample_index = st.slider("Select Test Scan Index to Visualize Output:", 0, max_idx, 0)
+        c1, c2 = st.columns([1, 2.5])
+        with c1:
+            st.image((b["X_te"][sample_index] * 255).astype(np.uint8),
+                     caption=f"Test scan #{sample_index} | True label: "
+                             f"{b['class_names'][b['y_te'][sample_index]]}", width=240)
+        with c2:
+            render_diagnostic_dashboard(b["cnn_p"][sample_index], b["rf_p"][sample_index],
+                                        b["svm_p"][sample_index], b["class_names"], key="batch")
+
+# =========================================================
+# MODE 3: NUMERICAL DATASET (CSV RADIOMICS)
+# =========================================================
+else:
+    st.subheader("📈 Numerical Radiomics Dataset (CNN-1D, Random Forest, SVM)")
+    st.info("Upload a CSV with numeric radiomic features and one label column "
+            "(e.g. Glioma / Meningioma / No Tumor / Pituitary). Without a CSV, a built-in sample is used.")
+
+    csv_file = st.file_uploader("Upload Radiomics CSV", type=["csv"])
+    if csv_file is not None:
+        df = pd.read_csv(csv_file)
+    else:
+        st.warning("No CSV uploaded. Using built-in sample radiomics dataset (240 records).")
+        df = make_synthetic_radiomics()
+
+    with st.expander("👀 Preview dataset", expanded=False):
+        st.dataframe(df.head(20), use_container_width=True)
+        st.caption(f"{df.shape[0]} rows × {df.shape[1]} columns")
+
+    target_col = st.selectbox("Select label (target) column:", df.columns,
+                              index=len(df.columns) - 1)
+    epochs = st.slider("1D-CNN training epochs", 10, 100, 40)
+
+    if st.button("🚀 Train & Classify Numerical Dataset"):
+        feat_df = df.drop(columns=[target_col]).select_dtypes(include=[np.number]).dropna(axis=1, how="all")
+        data = pd.concat([feat_df, df[target_col]], axis=1).dropna()
+
+        if feat_df.shape[1] < 4 or len(data) < 10:
+            st.error("Need at least 4 numeric feature columns and 10 valid rows.")
+            st.stop()
+
+        le = LabelEncoder()
+        y = le.fit_transform(data[target_col].astype(str))
+        class_names = list(le.classes_)
+        n_classes = len(class_names)
+        if n_classes < 2:
+            st.error("The label column must contain at least 2 classes.")
+            st.stop()
+
+        X = data[feat_df.columns].values.astype(np.float32)
+        X_tr, X_te, y_tr, y_te = safe_split(X, y)
+        scaler = StandardScaler().fit(X_tr)
+        X_tr_s, X_te_s = scaler.transform(X_tr), scaler.transform(X_te)
+
+        with st.spinner("Training 1D-CNN, Random Forest and SVM..."):
+            cnn = build_1d_cnn((X_tr_s.shape[1], 1), n_classes)
+            cnn.fit(X_tr_s[..., np.newaxis], y_tr, epochs=epochs, batch_size=16, verbose=0)
+            rf = RandomForestClassifier(n_estimators=100, random_state=42).fit(X_tr_s, y_tr)
+            svm = SVC(kernel='rbf', probability=True, random_state=42).fit(X_tr_s, y_tr)
+
+            cnn_p = cnn.predict(X_te_s[..., np.newaxis], verbose=0)
+            rf_p = align_probs(rf.predict_proba(X_te_s), rf.classes_, n_classes)
+            svm_p = align_probs(svm.predict_proba(X_te_s), svm.classes_, n_classes)
+
+        st.session_state["tab"] = {
+            "class_names": class_names, "X_te": X_te, "y_te": y_te,
+            "features": list(feat_df.columns),
+            "cnn_p": cnn_p, "rf_p": rf_p, "svm_p": svm_p,
+            "acc": {
+                "1D-CNN": accuracy_score(y_te, cnn_p.argmax(1)),
+                "Random Forest": accuracy_score(y_te, rf_p.argmax(1)),
+                "SVM": accuracy_score(y_te, svm_p.argmax(1)),
+            },
+            "n_train": len(y_tr),
+        }
+
+    if "tab" in st.session_state:
+        t = st.session_state["tab"]
+        st.success(f"Training complete: {t['n_train']} training records, {len(t['y_te'])} test records, "
+                   f"{len(t['class_names'])} classes.")
+        # accuracy cards use the shared color map; rename 1D-CNN key for coloring
+        render_accuracy({("CNN" if k == "1D-CNN" else k): v for k, v in t["acc"].items()})
+        st.divider()
+
+        sample_index = st.slider("Select Test Record Index to Visualize Output:",
+                                 0, len(t["y_te"]) - 1, 0, key="tab_idx")
+        st.markdown(f"**True label:** {t['class_names'][t['y_te'][sample_index]]}")
+        st.dataframe(pd.DataFrame([t["X_te"][sample_index]], columns=t["features"]),
+                     use_container_width=True)
+        render_diagnostic_dashboard(t["cnn_p"][sample_index], t["rf_p"][sample_index],
+                                    t["svm_p"][sample_index], t["class_names"], key="tab")
+
+st.divider()
+st.caption("⚠️ For academic research and decision-support demonstration only. "
+           "Not intended for clinical diagnosis or treatment decisions.")
